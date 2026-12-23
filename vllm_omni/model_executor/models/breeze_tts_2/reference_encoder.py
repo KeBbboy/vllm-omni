@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The bundled Qwen3 codec encoder used by Breeze voice cloning."""
 
+import weakref
+
 import torch
 from torch import nn
 from transformers.models.mimi.modeling_mimi import MimiConv1d
@@ -54,12 +56,24 @@ class BreezeReferenceEncoder(nn.Module):
         self.num_quantizers = config.encoder_valid_num_quantizers
         # Reference convolutions have large temporary workspaces. Compile
         # without a graph's permanently reserved workspace for every length.
-        self._compiled_encode = torch.compile(
-            self._encode_impl,
+        # Compile the unbound method and resolve ``self`` through a weakref in
+        # the outer wrapper so neither Dynamo nor the wrapper pins the encoder
+        # and dangling calls raise ReferenceError instead of a Dynamo error.
+        owner_ref = weakref.ref(self)
+        compiled_impl = torch.compile(
+            type(self)._encode_impl,
             fullgraph=True,
             dynamic=True,
             options={"triton.cudagraphs": False, "epilogue_fusion": False},
         )
+
+        def _encode(waveform_frames: torch.Tensor, sample_lengths: torch.Tensor) -> torch.Tensor:
+            owner = owner_ref()
+            if owner is None:
+                raise ReferenceError("BreezeReferenceEncoder instance has been garbage collected")
+            return compiled_impl(owner, waveform_frames, sample_lengths)
+
+        self._compiled_encode = _encode
 
     def forward(self, waveform: torch.Tensor, frames: int) -> torch.Tensor:
         return self.encode_batch([waveform], [frames])[0]

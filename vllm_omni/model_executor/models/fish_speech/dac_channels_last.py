@@ -568,12 +568,13 @@ class _ChannelsLastCodec:
                 self._window_masks[(frames, window)] = mask
         return self._transformer_layers(transformer, x, freqs, mask)
 
+    @classmethod
     def _transformer_layers(
-        self, transformer: WindowLimitedTransformer, x: torch.Tensor, freqs: torch.Tensor, mask: torch.Tensor | None
+        cls, transformer: WindowLimitedTransformer, x: torch.Tensor, freqs: torch.Tensor, mask: torch.Tensor | None
     ) -> torch.Tensor:
         x = transformer.look_ahead_conv(transformer.input_proj(x))
         for layer in transformer.layers:
-            h = x + layer.attention_layer_scale(self._attention(layer.attention, layer.attention_norm(x), freqs, mask))
+            h = x + layer.attention_layer_scale(cls._attention(layer.attention, layer.attention_norm(x), freqs, mask))
             x = h + layer.ffn_layer_scale(layer.feed_forward(layer.ffn_norm(h)))
         return transformer.output_proj(transformer.norm(x))
 
@@ -605,8 +606,9 @@ class _ChannelsLastCodec:
             transformer, x, freqs, rings, stream.positions, stream.slots, lengths, window
         )
 
+    @classmethod
     def _transformer_layers_ring(
-        self,
+        cls,
         transformer: WindowLimitedTransformer,
         x: torch.Tensor,
         freqs: torch.Tensor,
@@ -679,8 +681,9 @@ class _ChannelsLastCodec:
             cache_v.index_put_((slot_index, ring_index), v.to(cache_v.dtype))
         return x
 
+    @classmethod
     def _transformer_layers_kv(
-        self,
+        cls,
         transformer: WindowLimitedTransformer,
         x: torch.Tensor,
         freqs: torch.Tensor,
@@ -691,7 +694,7 @@ class _ChannelsLastCodec:
         x = transformer.look_ahead_conv(transformer.input_proj(x))
         new_kv = []
         for layer, keys, values in zip(transformer.layers, cached_k, cached_v, strict=True):
-            out, k, v = self._attention_kv(layer.attention, layer.attention_norm(x), freqs, mask, keys, values)
+            out, k, v = cls._attention_kv(layer.attention, layer.attention_norm(x), freqs, mask, keys, values)
             h = x + layer.attention_layer_scale(out)
             x = h + layer.ffn_layer_scale(layer.feed_forward(layer.ffn_norm(h)))
             new_kv.append((k, v))
@@ -728,6 +731,7 @@ class _ChannelsLastCodec:
         residual adds, casts) around four GEMMs and the attention; Inductor
         fuses the elementwise work, which is most of a small window's time.
         """
+        # These are classmethods so the compiled callables bind the class, not ``self``.
         self._transformer_layers = torch.compile(self._transformer_layers, dynamic=True, fullgraph=True)
         self._transformer_layers_kv = torch.compile(self._transformer_layers_kv, dynamic=True, fullgraph=True)
         self._transformer_layers_ring = torch.compile(self._transformer_layers_ring, dynamic=True, fullgraph=True)

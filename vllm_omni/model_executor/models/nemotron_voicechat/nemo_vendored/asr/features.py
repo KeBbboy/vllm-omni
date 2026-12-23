@@ -1,6 +1,7 @@
 # Copyright (c) 2018 Ryan Leary
 # SPDX-FileCopyrightText: Copyright (c) 2020 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -34,8 +35,11 @@
 # Vendored from NVIDIA-NeMo/Speech (branch nemotron-labs-voicechat) nemo/collections/asr/parts/preprocessing/features.py; training-only code removed.
 # Removed: WaveformFeaturizer / FeaturizerFactory (data-loading only, required perturb/segment).
 
+import functools
+import inspect
 import math
 import random
+import weakref
 from typing import Optional, Tuple, Union
 
 import numpy as np
@@ -283,7 +287,21 @@ class FilterbankFeatures(nn.Module):
 
         self.use_grads = use_grads
         if not use_grads:
-            self.forward = torch.no_grad()(self.forward)
+            # Avoid capturing ``self`` strongly in the no_grad wrapper.
+            self_ref = weakref.ref(self)
+            forward_impl = type(self).forward
+            signature = inspect.signature(self.forward)
+
+            @functools.wraps(forward_impl)
+            def _forward_no_grad(*args, **kwargs):
+                owner = self_ref()
+                if owner is None:
+                    raise ReferenceError("FilterbankFeatures instance has been garbage collected")
+                with torch.no_grad():
+                    return forward_impl(owner, *args, **kwargs)
+
+            _forward_no_grad.__signature__ = signature
+            self.forward = _forward_no_grad
         self._rng = random.Random() if rng is None else rng
         self.nb_augmentation_prob = nb_augmentation_prob
         if self.nb_augmentation_prob > 0.0:
