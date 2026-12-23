@@ -196,12 +196,20 @@ def test_breeze_reference_encoder_releases_without_gc(monkeypatch: pytest.Monkey
     with _gc_disabled():
         with monkeypatch.context() as mp:
             _patch_breeze_deps(mp, _stub_fake_compile)
+
+            def _fake_encode_impl(
+                self: object,
+                waveform_frames: torch.Tensor,
+                sample_lengths: torch.Tensor,
+            ) -> torch.Tensor:
+                del self
+                calls.append((waveform_frames, sample_lengths))
+                return waveform_frames + 1.0
+
             mp.setattr(
                 breeze_ref_mod.BreezeReferenceEncoder,
                 "_encode_impl",
-                lambda self, waveform_frames, sample_lengths: (
-                    calls.append((waveform_frames, sample_lengths)) or waveform_frames + 1.0
-                ),
+                _fake_encode_impl,
             )
             breeze = breeze_ref_mod.BreezeReferenceEncoder(_fake_breeze_vllm_config())
 
