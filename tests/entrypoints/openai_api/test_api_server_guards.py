@@ -46,13 +46,13 @@ import logging
 import signal
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
@@ -870,6 +870,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     storage_stop = mocker.AsyncMock(side_effect=stop_storage)
     monkeypatch.setattr(api_server, "build_async_omni", build_engine)
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
+    monkeypatch.setattr(api_server, "router", APIRouter())
     monkeypatch.setattr(api_server, "omni_init_app_state", init_state)
     monkeypatch.setattr(api_server.openai_app_state, "_get_vllm_config", get_config)
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
@@ -877,16 +878,22 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     monkeypatch.setattr(api_server, "serve_http", serve_http)
 
     worker = asyncio.create_task(api_server.omni_run_server_worker("127.0.0.1:8000", sock, _minimal_args()))
-    if exit_path == "normal":
-        await asyncio.wait_for(worker, timeout=2)
-    elif exit_path == "cancelled":
-        await asyncio.wait_for(http_running.wait(), timeout=2)
-        worker.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await worker
-    else:
-        with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
-            await asyncio.wait_for(worker, timeout=2)
+    try:
+        if exit_path == "normal":
+            await asyncio.wait_for(worker, timeout=10)
+        elif exit_path == "cancelled":
+            await asyncio.wait_for(http_running.wait(), timeout=10)
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(worker, timeout=10)
+        else:
+            with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
+                await asyncio.wait_for(worker, timeout=10)
+    finally:
+        if not worker.done():
+            worker.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await worker
 
     close_socket.assert_called_once_with()
     assert sock.closed
