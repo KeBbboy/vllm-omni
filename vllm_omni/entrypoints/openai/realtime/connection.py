@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import binascii
+import inspect
 import io
 import json
 import warnings
 import wave
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, get_args
 
@@ -208,6 +210,50 @@ class _ResolvedResponse:
     output_speed: float = 1.0
 
 
+def _unsent_mm_hashes(engine_input: Any) -> tuple[str, ...]:
+    """Return sender-cache hashes for multimodal items carrying payload data.
+
+    Preprocessing records new items in the frontend P0 sender cache while
+    attaching their data in ``mm_kwargs`` for Stage 0 (P1); already-cached
+    items carry ``None`` and are already present on P1.
+    """
+    if not isinstance(engine_input, Mapping):
+        return ()
+    singletons = (
+        (engine_input.get("encoder_prompt"), engine_input.get("decoder_prompt"))
+        if "encoder_prompt" in engine_input
+        else (engine_input,)
+    )
+    unsent: list[str] = []
+    for singleton in singletons:
+        if not isinstance(singleton, Mapping) or singleton.get("skip_mm_cache"):
+            continue
+        mm_kwargs = singleton.get("mm_kwargs")
+        mm_hashes = singleton.get("mm_hashes")
+        if not isinstance(mm_kwargs, Mapping) or not isinstance(mm_hashes, Mapping):
+            continue
+        for modality, items in mm_kwargs.items():
+            if not items:
+                continue
+            for mm_hash, item in zip(mm_hashes.get(modality, ()), items):
+                if isinstance(mm_hash, str) and item is not None:
+                    unsent.append(mm_hash)
+    return tuple(unsent)
+
+
+@dataclass(slots=True)
+class _PendingMMSubmission:
+    """Tracks new P0 sender-cache entries until Stage 0 accepts the request."""
+
+    engine_input: Any
+    mm_hashes: tuple[str, ...]
+    settled: bool = False
+
+    def mark_submitted(self) -> None:
+        self.settled = True
+        self.engine_input = None
+
+
 class OpenAIFullDuplexConnection:
     """Handle one OpenAI Realtime WebSocket session."""
 
@@ -236,6 +282,7 @@ class OpenAIFullDuplexConnection:
 
         self._connected = True
         self._response_task: asyncio.Task | None = None
+        self._pending_response_mm: _PendingMMSubmission | None = None
         # #11074: transcription-mode sessions replace responses with
         # per-turn ASR; the committed audio is the only model input.
         self._transcription_mode = False
@@ -253,6 +300,38 @@ class OpenAIFullDuplexConnection:
         self._response_cancel_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._session_trace: SessionTrace | None = None
+
+    def _track_unsent_mm(self, engine_input: Any) -> _PendingMMSubmission:
+        mm_hashes = _unsent_mm_hashes(engine_input)
+        return _PendingMMSubmission(
+            engine_input=None if not mm_hashes else engine_input,
+            mm_hashes=mm_hashes,
+            settled=not mm_hashes,
+        )
+
+    def _settle_unsubmitted_mm(self, pending: _PendingMMSubmission | None) -> None:
+        if pending is None:
+            return
+        if self._pending_response_mm is pending:
+            self._pending_response_mm = None
+        pending.engine_input = None
+        if pending.settled:
+            return
+        pending.settled = True
+        renderer = getattr(self.chat_handler, "renderer", None) or getattr(self.engine, "renderer", None)
+        queue_invalidations = getattr(renderer, "queue_mm_cache_invalidations", None)
+        if callable(queue_invalidations):
+            queue_invalidations(pending.mm_hashes)
+
+    def _engine_generate_accepts_submitted(self) -> bool:
+        try:
+            return "submitted" in inspect.signature(self.engine.generate).parameters
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _future_succeeded(future: asyncio.Future[None] | None) -> bool:
+        return future is not None and future.done() and not future.cancelled() and future.exception() is None
 
     # ------------------------------------------------------------------ #
     #  Lifecycle                                                          #
@@ -987,14 +1066,25 @@ class OpenAIFullDuplexConnection:
                     sp.temperature = 0.0
                     sp.max_tokens = 4096
                     thinker_params_configured = True
+        pending_mm = self._track_unsent_mm(engine_input)
+        submitted: asyncio.Future[None] | None = None
+        gen: Any = None
         try:
+            gen_kwargs: dict[str, Any] = {}
+            if self._engine_generate_accepts_submitted():
+                submitted = asyncio.get_running_loop().create_future()
+                gen_kwargs["submitted"] = submitted
             gen = self.engine.generate(
                 prompt=engine_input,
                 request_id=request_id,
                 sampling_params_list=sampling_params_list,
                 output_modalities=["text"],
+                **gen_kwargs,
             )
+            if submitted is None:
+                pending_mm.mark_submitted()
             async for output in gen:
+                pending_mm.mark_submitted()
                 outputs = getattr(output, "outputs", None) or ()
                 delta = (outputs[0].text or "") if outputs else ""
                 if delta:
@@ -1008,6 +1098,7 @@ class OpenAIFullDuplexConnection:
                             "delta": delta,
                         }
                     )
+            pending_mm.mark_submitted()
         except Exception as exc:
             logger.warning("[realtime] transcription failed for %s: %s", item_id, exc)
             await self._send_event(
@@ -1021,8 +1112,21 @@ class OpenAIFullDuplexConnection:
             )
             return
         finally:
-            if self._active_transcription_request_id == request_id:
-                self._active_transcription_request_id = None
+            try:
+                if self._future_succeeded(submitted):
+                    pending_mm.mark_submitted()
+                aclose = getattr(gen, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        logger.debug("Error closing transcription generator for %s", request_id, exc_info=True)
+            finally:
+                if self._future_succeeded(submitted):
+                    pending_mm.mark_submitted()
+                if self._active_transcription_request_id == request_id:
+                    self._active_transcription_request_id = None
+                self._settle_unsubmitted_mm(pending_mm)
 
         await self._send_event(
             {
@@ -1281,22 +1385,34 @@ class OpenAIFullDuplexConnection:
         except VLLMValidationError as exc:
             await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
             return
+        self._settle_unsubmitted_mm(self._pending_response_mm)
+        pending_mm = self._track_unsent_mm(engine_input)
+        self._pending_response_mm = pending_mm
         if response.input is None:
             s.commit_model_context_items(preflight_items)
 
         response_id = _gen_id("resp")
-        await self._send_event(
-            types.ResponseCreatedEvent(
-                event_id=_gen_id("evt"),
-                type="response.created",
-                response=self._response_object(response_id, response, "in_progress"),
+        try:
+            await self._send_event(
+                types.ResponseCreatedEvent(
+                    event_id=_gen_id("evt"),
+                    type="response.created",
+                    response=self._response_object(response_id, response, "in_progress"),
+                )
             )
-        )
+        except BaseException:
+            self._settle_unsubmitted_mm(pending_mm)
+            raise
 
         s.active_response = ActiveResponse(response_id=response_id, request_id=f"rt-{response_id}")
 
         self._response_cancel_event.clear()
+
+        def _on_response_task_done(_task: asyncio.Task[Any]) -> None:
+            self._settle_unsubmitted_mm(pending_mm)
+
         self._response_task = asyncio.create_task(self._run_response(response_id, response, engine_input))
+        self._response_task.add_done_callback(_on_response_task_done)
 
     def _response_object(
         self,
@@ -1327,9 +1443,14 @@ class OpenAIFullDuplexConnection:
         response: _ResolvedResponse,
         engine_input: EngineInput,
     ):
+        pending_mm = self._pending_response_mm
+        if pending_mm is None or (not pending_mm.settled and pending_mm.engine_input is not engine_input):
+            pending_mm = self._track_unsent_mm(engine_input)
+            self._pending_response_mm = pending_mm
         s = self.session
         active = s.active_response
         if active is None:
+            self._settle_unsubmitted_mm(pending_mm)
             return
 
         completed = False
@@ -1359,6 +1480,7 @@ class OpenAIFullDuplexConnection:
                     await self._fail_response(s, response_id, response, active.item_id)
                 s.active_response = None
             finally:
+                self._settle_unsubmitted_mm(pending_mm)
                 if self._session_trace is not None:
                     self._session_trace.finish_turn(response_id, outcome)
                 if token is not None:
@@ -1660,8 +1782,13 @@ class OpenAIFullDuplexConnection:
                         sp.structured_outputs = parser_request.structured_outputs
                     thinker_params_configured = True
 
+        pending_mm = self._pending_response_mm
         sampling_params_list = self.chat_handler._fix_audio_stream_output_kinds(sampling_params_list, modalities)
         opt_kwargs = self._build_generate_opt_kwargs(response)
+        submitted: asyncio.Future[None] | None = None
+        if self._engine_generate_accepts_submitted():
+            submitted = asyncio.get_running_loop().create_future()
+            opt_kwargs["submitted"] = submitted
         gen = self.engine.generate(
             prompt=engine_input,
             request_id=active.request_id,
@@ -1669,9 +1796,13 @@ class OpenAIFullDuplexConnection:
             output_modalities=modalities,
             **opt_kwargs,
         )
+        if submitted is None and pending_mm is not None:
+            pending_mm.mark_submitted()
 
         try:
             async for output in gen:
+                if pending_mm is not None:
+                    pending_mm.mark_submitted()
                 if not self._connected:
                     cancelled = True
                     break
@@ -1722,16 +1853,22 @@ class OpenAIFullDuplexConnection:
                         await handle_parser_delta(delta_msg)
                     elif delta_text:
                         await emit_content_delta(delta_text)
+            if pending_mm is not None:
+                pending_mm.mark_submitted()
 
         except asyncio.CancelledError:
             cancelled = True
         finally:
+            if pending_mm is not None and self._future_succeeded(submitted):
+                pending_mm.mark_submitted()
             aclose = getattr(gen, "aclose", None)
             if aclose is not None:
                 try:
                     await aclose()
                 except Exception:
                     logger.debug("Error closing generator for %s", active.request_id, exc_info=True)
+            if pending_mm is not None and self._future_succeeded(submitted):
+                pending_mm.mark_submitted()
 
         if self._response_cancel_event.is_set():
             cancelled = True
@@ -2045,6 +2182,9 @@ class OpenAIFullDuplexConnection:
                 await self._response_task
             except asyncio.CancelledError:
                 pass
+        # If the task was cancelled before _run_response entered its try block,
+        # invalidate any unsubmitted P0 sender-cache entries before returning.
+        self._settle_unsubmitted_mm(self._pending_response_mm)
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.
@@ -2441,11 +2581,16 @@ class OpenAIFullDuplexConnection:
             tool_dicts=converted_tools,
             skip_mm_cache=skip_mm_cache,
         )
-        if engine_input.get("prompt_token_ids") is None:
-            raise RuntimeError("Realtime renderer did not return prompt token IDs")
-        effective_voice = voice if voice is not None else s.output_voice
-        if effective_voice:
-            set_prompt_speaker(engine_input, effective_voice)
+        try:
+            if engine_input.get("prompt_token_ids") is None:
+                raise RuntimeError("Realtime renderer did not return prompt token IDs")
+            effective_voice = voice if voice is not None else s.output_voice
+            if effective_voice:
+                set_prompt_speaker(engine_input, effective_voice)
+        except BaseException:
+            if not skip_mm_cache:
+                self._settle_unsubmitted_mm(self._track_unsent_mm(engine_input))
+            raise
         return engine_input
 
     # ------------------------------------------------------------------ #

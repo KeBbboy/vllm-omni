@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import wave
@@ -19,6 +20,7 @@ from openai.types import realtime as types
 from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.inputs import MultiModalKwargsItem, MultiModalKwargsItems
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
@@ -2007,3 +2009,501 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+def _image_item(item_id: str, url: str) -> types.RealtimeConversationItemUserMessage:
+    return types.RealtimeConversationItemUserMessage(
+        id=item_id,
+        type="message",
+        role="user",
+        content=[{"type": "input_image", "image_url": url}],
+    )
+
+
+class _KeyReplicatedMMCacheHarness:
+    """Simulates P0/P1 key-replicated multimodal cache behavior (#13058)."""
+
+    def __init__(self) -> None:
+        self.p0_cached: set[str] = set()
+        self.p1_cached: set[str] = set()
+        self.pending_invalidations: set[str] = set()
+        self.invalidated_calls: list[list[str]] = []
+        self.rendered_with_data: list[dict[str, list[bool]]] = []
+        self.cache_misses: list[tuple[str, str]] = []
+        self.aborted_request_ids: list[str] = []
+        self.on_before_submit: Any = None
+        self.on_after_submit: Any = None
+        self.model_config = SimpleNamespace(max_model_len=4096, multimodal_config=None, hf_config=None)
+
+    def get_tokenizer(self) -> object:
+        return SimpleNamespace(decode=lambda ids, **_kwargs: "")
+
+    def queue_mm_cache_invalidations(self, mm_hashes: Any) -> None:
+        hashes = list(mm_hashes)
+        self.invalidated_calls.append(hashes)
+        self.pending_invalidations.update(h for h in hashes if h in self.p0_cached)
+
+    @staticmethod
+    def _extract_media_hashes(messages: list[dict[str, Any]]) -> dict[str, list[str]]:
+        media: dict[str, list[str]] = {}
+        for msg in messages:
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "input_audio":
+                    data = part["input_audio"]["data"]
+                    digest = hashlib.sha256(data.encode("utf-8")).hexdigest()[:16]
+                    media.setdefault("audio", []).append(f"audio:{digest}")
+                elif part.get("type") == "image_url":
+                    url = part["image_url"]["url"]
+                    media.setdefault("image", []).append(f"image:{url}")
+        return media
+
+    async def render_chat_async(
+        self,
+        conversations: list[list[dict[str, Any]]],
+        _chat_params: Any,
+        _tok_params: Any,
+        *,
+        skip_mm_cache: bool = False,
+        **_kwargs: Any,
+    ):
+        if self.pending_invalidations:
+            self.p0_cached.difference_update(self.pending_invalidations)
+            self.pending_invalidations.clear()
+
+        mm_hashes = self._extract_media_hashes(conversations[0])
+        if not mm_hashes:
+            return conversations, [{"type": "token", "prompt_token_ids": [1, 2]}]
+
+        if skip_mm_cache:
+            mm_kwargs = MultiModalKwargsItems(
+                {modality: [MultiModalKwargsItem({}) for _ in hashes] for modality, hashes in mm_hashes.items()}
+            )
+            return conversations, [
+                {
+                    "type": "multimodal",
+                    "prompt_token_ids": [1, 2, 3],
+                    "mm_hashes": mm_hashes,
+                    "mm_kwargs": mm_kwargs,
+                    "skip_mm_cache": True,
+                }
+            ]
+
+        raw_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {}
+        with_data: dict[str, list[bool]] = {}
+        for modality, hashes in mm_hashes.items():
+            items: list[MultiModalKwargsItem | None] = []
+            flags: list[bool] = []
+            for mm_hash in hashes:
+                if mm_hash in self.p0_cached:
+                    items.append(None)
+                    flags.append(False)
+                else:
+                    self.p0_cached.add(mm_hash)
+                    items.append(MultiModalKwargsItem({}))
+                    flags.append(True)
+            raw_kwargs[modality] = items
+            with_data[modality] = flags
+        self.rendered_with_data.append(with_data)
+        return conversations, [
+            {
+                "type": "multimodal",
+                "prompt_token_ids": [1, 2, 3],
+                "mm_hashes": mm_hashes,
+                "mm_kwargs": MultiModalKwargsItems(raw_kwargs),
+            }
+        ]
+
+    async def preprocess_chat(self, request: Any, messages: list[dict[str, Any]], **kwargs: Any):
+        tok_params = request.build_tok_params(self.model_config)
+        return await self.render_chat_async(
+            [messages],
+            kwargs.get("default_template_kwargs"),
+            tok_params,
+            skip_mm_cache=bool(kwargs.get("skip_mm_cache", False)),
+        )
+
+    async def abort(self, request_id: str) -> None:
+        self.aborted_request_ids.append(request_id)
+
+    async def generate(
+        self,
+        *,
+        prompt: dict[str, Any],
+        request_id: str,
+        sampling_params_list: Any,
+        output_modalities: list[str],
+        submitted: asyncio.Future[None] | None = None,
+        **_kwargs: Any,
+    ):
+        del sampling_params_list, output_modalities
+        if self.on_before_submit is not None:
+            await self.on_before_submit()
+
+        mm_kwargs = prompt.get("mm_kwargs") or {}
+        mm_hashes = prompt.get("mm_hashes") or {}
+        for modality, items in mm_kwargs.items():
+            for mm_hash, item in zip(mm_hashes.get(modality, ()), items):
+                if item is not None:
+                    self.p1_cached.add(mm_hash)
+                elif mm_hash not in self.p1_cached:
+                    self.cache_misses.append((request_id, mm_hash))
+                    raise RuntimeError(
+                        f"Multi-modal cache miss for request {request_id}: P0/P1 cache drift ({mm_hash})"
+                    )
+
+        if submitted is not None and not submitted.done():
+            submitted.set_result(None)
+
+        if self.on_after_submit is not None:
+            await self.on_after_submit()
+
+        yield _text_output("ok", [10])
+
+    def make_connection(self, websocket: Any = None) -> OpenAIFullDuplexConnection:
+        ws = websocket if websocket is not None else _FakeWebSocket()
+        engine = SimpleNamespace(
+            model_config=self.model_config,
+            default_sampling_params_list=[],
+            generate=self.generate,
+            abort=self.abort,
+            renderer=self,
+        )
+        chat_handler = SimpleNamespace(
+            renderer=self,
+            chat_template=None,
+            chat_template_content_format="auto",
+            _effective_chat_template_kwargs=lambda _request: {},
+            _preprocess_chat=self.preprocess_chat,
+            _fix_audio_stream_output_kinds=lambda params, _modalities: params,
+        )
+        conn = OpenAIFullDuplexConnection(
+            websocket=ws,
+            engine=engine,
+            model_name="test-model",
+            chat_handler=chat_handler,
+        )
+        conn.session.config.output_modalities = ["text"]
+        return conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_kind", ["audio", "image"])
+@pytest.mark.parametrize(
+    "exit_kind",
+    [
+        "before_task_start",
+        "during_opening_events",
+        "before_engine_submit",
+        "parser_error",
+        "send_created_cancelled",
+        "superseded_by_new_response_create",
+    ],
+)
+async def test_pre_submit_response_exit_invalidates_only_unsent_mm_hashes(
+    monkeypatch: pytest.MonkeyPatch,
+    media_kind: str,
+    exit_kind: str,
+) -> None:
+    """#13058: if a response exits before Stage 0 receives the request, only its
+    newly cached multimodal items are invalidated so the next turn resends them
+    without failing on P0/P1 cache drift, while items already cached on P1 stay."""
+    harness = _KeyReplicatedMMCacheHarness()
+    ws = _FakeWebSocket()
+    connection = harness.make_connection(ws)
+
+    if media_kind == "audio":
+        old_item = _audio_item("item_old", b"\x01\x00" * 240)
+        new_item = _audio_item("item_new", b"\x02\x00" * 240)
+    else:
+        old_item = _image_item("item_old", "data:image/png;base64,OLDIMG")
+        new_item = _image_item("item_new", "data:image/png;base64,NEWIMG")
+
+    # Warm-up turn: populate both P0 and P1 with old_item.
+    connection.session.insert_item(old_item)
+    await connection._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_warmup"))
+    assert connection._response_task is not None
+    await connection._response_task
+    assert _websocket_events(ws)[-1]["response"]["status"] == "completed"
+    (old_hash,) = list(harness.p1_cached)
+
+    # Second turn adds new_item, then exits before engine submission.
+    connection.session.insert_item(new_item)
+
+    if exit_kind == "before_task_start":
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_first")
+        )
+        # Cancel immediately in the same coroutine turn before _response_task first steps.
+        await connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel")
+        )
+    elif exit_kind == "during_opening_events":
+        entered_opening = asyncio.Event()
+        release_opening = asyncio.Event()
+        orig_send_event = connection._send_event
+
+        async def _hold_opening(event: Any) -> None:
+            if getattr(event, "type", None) == "response.output_item.added":
+                entered_opening.set()
+                await release_opening.wait()
+            await orig_send_event(event)
+
+        monkeypatch.setattr(connection, "_send_event", _hold_opening)
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_first")
+        )
+        await asyncio.wait_for(entered_opening.wait(), timeout=5)
+        await connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel")
+        )
+        monkeypatch.setattr(connection, "_send_event", orig_send_event)
+    elif exit_kind == "before_engine_submit":
+        entered_generate = asyncio.Event()
+        release_generate = asyncio.Event()
+
+        async def _hold_submit() -> None:
+            entered_generate.set()
+            await release_generate.wait()
+
+        harness.on_before_submit = _hold_submit
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_first")
+        )
+        await asyncio.wait_for(entered_generate.wait(), timeout=5)
+        await connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel")
+        )
+        harness.on_before_submit = None
+    elif exit_kind == "parser_error":
+
+        def _boom(_request: Any) -> Any:
+            raise RuntimeError("parser init failed before submit")
+
+        monkeypatch.setattr(connection, "_build_response_parser", _boom)
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_first")
+        )
+        assert connection._response_task is not None
+        await connection._response_task
+        assert _websocket_events(ws)[-1]["response"]["status"] == "failed"
+        monkeypatch.undo()
+    elif exit_kind == "send_created_cancelled":
+        entered_created = asyncio.Event()
+        release_created = asyncio.Event()
+        orig_send_event = connection._send_event
+
+        async def _hold_created(event: Any) -> None:
+            if getattr(event, "type", None) == "response.created":
+                entered_created.set()
+                await release_created.wait()
+            await orig_send_event(event)
+
+        monkeypatch.setattr(connection, "_send_event", _hold_created)
+        create_task = asyncio.create_task(
+            connection._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_first"))
+        )
+        await asyncio.wait_for(entered_created.wait(), timeout=5)
+        create_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await create_task
+        monkeypatch.setattr(connection, "_send_event", orig_send_event)
+    elif exit_kind == "superseded_by_new_response_create":
+        # A second response.create arriving before the first response task starts
+        # cancels the first inside _handle_response_create and must immediately
+        # resend the unsent item on that superseding response itself.
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_first")
+        )
+        ws.messages.clear()
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_superseding")
+        )
+        assert connection._response_task is not None
+        await connection._response_task
+        done_events = [e for e in _websocket_events(ws) if e["type"] == "response.done"]
+        assert done_events and done_events[-1]["response"]["status"] == "completed"
+        assert harness.cache_misses == []
+        assert len(harness.invalidated_calls) == 1
+        assert harness.rendered_with_data[-1][media_kind] == [False, True]
+        return
+
+    new_hashes = harness.p0_cached - {old_hash}
+    assert len(new_hashes) == 1
+    (new_hash,) = list(new_hashes)
+    assert new_hash not in harness.p1_cached
+
+    # Follow-up turn must resend new_item (True) while keeping old_item cached (False), and succeed.
+    ws.messages.clear()
+    await connection._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_second"))
+    assert connection._response_task is not None
+    await connection._response_task
+
+    done_events = [e for e in _websocket_events(ws) if e["type"] == "response.done"]
+    assert done_events and done_events[-1]["response"]["status"] == "completed"
+    assert harness.cache_misses == []
+    assert harness.invalidated_calls == [[new_hash]]
+    assert harness.rendered_with_data[-1][media_kind] == [False, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_stage", ["immediate_eof", "before_engine_submit"])
+async def test_disconnect_before_submit_invalidates_mm_cache_for_next_connection(
+    disconnect_stage: str,
+) -> None:
+    """#13058: client disconnecting right after response.create must not poison
+    the shared frontend multimodal cache for a reconnecting client."""
+    harness = _KeyReplicatedMMCacheHarness()
+    audio_payload = base64.b64encode(b"\x03\x00" * 240).decode("ascii")
+
+    if disconnect_stage == "immediate_eof":
+        ws1 = _ScriptedWebSocket(
+            [
+                json.dumps({"type": "session.update", "session": {"type": "realtime", "output_modalities": ["text"]}}),
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_audio", "audio": audio_payload}],
+                        },
+                    }
+                ),
+                json.dumps({"type": "response.create"}),
+            ]
+        )
+        conn1 = harness.make_connection(ws1)
+        await conn1.handle_connection()
+    else:
+        entered_generate = asyncio.Event()
+        allow_disconnect = asyncio.Event()
+
+        async def _hold_submit() -> None:
+            entered_generate.set()
+            await asyncio.Event().wait()
+
+        harness.on_before_submit = _hold_submit
+
+        class _ControlledWebSocket(_FakeWebSocket):
+            def __init__(self) -> None:
+                super().__init__()
+                self._frames = [
+                    json.dumps(
+                        {"type": "session.update", "session": {"type": "realtime", "output_modalities": ["text"]}}
+                    ),
+                    json.dumps(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_audio", "audio": audio_payload}],
+                            },
+                        }
+                    ),
+                    json.dumps({"type": "response.create"}),
+                ]
+
+            async def accept(self) -> None:
+                pass
+
+            async def receive_text(self) -> str:
+                if self._frames:
+                    return self._frames.pop(0)
+                await allow_disconnect.wait()
+                raise WebSocketDisconnect()
+
+        conn1 = harness.make_connection(_ControlledWebSocket())
+        conn_task = asyncio.create_task(conn1.handle_connection())
+        await asyncio.wait_for(entered_generate.wait(), timeout=5)
+        allow_disconnect.set()
+        await conn_task
+        harness.on_before_submit = None
+
+    assert harness.p1_cached == set()
+
+    # Reconnect on a second connection sharing the same renderer/cache and send the same audio.
+    ws2 = _FakeWebSocket()
+    conn2 = harness.make_connection(ws2)
+    conn2.session.insert_item(_audio_item("item_retry", b"\x03\x00" * 240))
+    await conn2._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_retry"))
+    assert conn2._response_task is not None
+    await conn2._response_task
+
+    assert harness.cache_misses == []
+    done_events = [e for e in _websocket_events(ws2) if e["type"] == "response.done"]
+    assert done_events and done_events[-1]["response"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_transcription_disconnect_before_submit_invalidates_mm_cache() -> None:
+    """Disconnecting while a transcription request is still pre-submit must also
+    invalidate its unsent audio hash on the shared frontend renderer."""
+    harness = _KeyReplicatedMMCacheHarness()
+    entered_generate = asyncio.Event()
+
+    async def _hold_submit() -> None:
+        entered_generate.set()
+        await asyncio.Event().wait()
+
+    harness.on_before_submit = _hold_submit
+    conn1 = harness.make_connection(_FakeWebSocket())
+    conn1._transcription_mode = True
+    item = _audio_item("item_asr", b"\x04\x00" * 240)
+    conn1._enqueue_transcription(item, language=None, prompt=None)
+    await asyncio.wait_for(entered_generate.wait(), timeout=5)
+    await conn1._cleanup()
+    harness.on_before_submit = None
+
+    assert harness.p1_cached == set()
+
+    ws2 = _FakeWebSocket()
+    conn2 = harness.make_connection(ws2)
+    conn2.session.insert_item(_audio_item("item_retry", b"\x04\x00" * 240))
+    await conn2._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_retry"))
+    assert conn2._response_task is not None
+    await conn2._response_task
+
+    assert harness.cache_misses == []
+    done_events = [e for e in _websocket_events(ws2) if e["type"] == "response.done"]
+    assert done_events and done_events[-1]["response"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_post_submit_cancel_preserves_submitted_mm_cache_items() -> None:
+    """Once Stage 0 has accepted the request (submitted future resolved), a mid-stream
+    response.cancel must NOT invalidate multimodal items that P1 already cached."""
+    harness = _KeyReplicatedMMCacheHarness()
+    submitted_to_p1 = asyncio.Event()
+
+    async def _hold_after_submit() -> None:
+        submitted_to_p1.set()
+        await asyncio.Event().wait()
+
+    harness.on_after_submit = _hold_after_submit
+    ws = _FakeWebSocket()
+    connection = harness.make_connection(ws)
+    connection.session.insert_item(_audio_item("item_submitted", b"\x05\x00" * 240))
+
+    await connection._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_first"))
+    await asyncio.wait_for(submitted_to_p1.wait(), timeout=5)
+    await connection._handle_response_cancel(types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel"))
+    harness.on_after_submit = None
+
+    assert len(harness.p1_cached) == 1
+    assert harness.invalidated_calls == []
+
+    ws.messages.clear()
+    await connection._handle_response_create(types.ResponseCreateEvent(type="response.create", event_id="evt_second"))
+    assert connection._response_task is not None
+    await connection._response_task
+
+    assert harness.cache_misses == []
+    assert harness.rendered_with_data[-1]["audio"] == [False]
+    done_events = [e for e in _websocket_events(ws) if e["type"] == "response.done"]
+    assert done_events and done_events[-1]["response"]["status"] == "completed"
